@@ -6,30 +6,28 @@ use thirtyfour::prelude::*;
 use tokio::time::sleep;
 use serde_json::json;
 
-// How often (in milliseconds) each pane reloads the live Vistar page.
-// Lower = more "live" but more network/CPU load. The LHC Vistar images
-// only regenerate every few seconds server-side, so going much below
-// ~3000ms gains little.
-const REFRESH_MS: u64 = 3000;
-
 #[tokio::main]
 async fn main() -> WebDriverResult<()> {
     println!("Initializing the 4-way LHC Vistar Command Center...");
 
-    // Define the 4 URLs you want to use in the dashboard
-    let urls = [
-        "https://op-webtools.web.cern.ch/vistar/vistars.php?usr=LHC1",
-        "https://op-webtools.web.cern.ch/vistar/?usr=ADE",
-        "https://op-webtools.web.cern.ch/vistar/?usr=ACCRTT",
-        "https://op-webtools.web.cern.ch/vistar/?usr=LHCLUMINOSITY",
-    ];
+    // Each Vistar page (e.g. ?usr=LHC1) is just a wrapper that displays a
+    // single PNG and swaps its <img src> on a timer. We skip the wrapper and
+    // embed those PNGs directly, then refresh each image in place. Swapping a
+    // pre-loaded image keeps the previous frame on screen until the new one
+    // has fully decoded, so the panes stay "constantly open" with no flashing.
+    //
+    // `refreshMs` mirrors the refresh rate the Vistar site itself uses for
+    // each image. Polling faster than that just re-downloads identical bytes.
+    let panes = json!([
+        { "img": "https://vistar-capture.s3.cern.ch/lhc1.png",     "refreshMs": 8000 },
+        { "img": "https://vistar-capture.s3.cern.ch/ade.png",      "refreshMs": 1100 },
+        { "img": "https://vistar-capture.s3.cern.ch/accpoprt.png", "refreshMs": 1100 },
+        { "img": "https://vistar-capture.s3.cern.ch/lhclumi.png",  "refreshMs": 1100 }
+    ]);
+    let config_json = panes.to_string();
 
-    // The panes are built and refreshed entirely in JavaScript. We only need
-    // to inject the URL list and the refresh interval into the page; the rest
-    // is a static template (kept as a raw string so we don't have to escape
-    // every CSS/JS brace).
-    let config_json = json!({ "urls": urls, "refreshMs": REFRESH_MS }).to_string();
-
+    // Static template kept as a raw string so we don't have to escape every
+    // CSS/JS brace. Only the pane config is injected.
     let html_head = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -56,75 +54,47 @@ async fn main() -> WebDriverResult<()> {
             overflow: hidden;
             background-color: #000;
         }
-        .pane iframe {
+        .pane img {
             position: absolute;
             top: 0;
             left: 0;
             width: 100%;
             height: 100%;
-            border: none;
-            overflow: hidden;
-            pointer-events: none; /* Prevents accidental scrolling/clicking */
-            opacity: 0;
-            transition: opacity 0.4s ease-in-out;
-        }
-        .pane iframe.active {
-            opacity: 1;
+            object-fit: contain; /* show the whole page1 without distortion */
+            pointer-events: none;
         }
     </style>
 </head>
 <body>
     <div class="grid-container" id="grid"></div>
     <script>
-    const CONFIG = "#;
+    const PANES = "#;
 
     let html_tail = r#";
 
-    // Append a cache-busting timestamp so every reload fetches a fresh copy
-    // from CERN instead of a stale cached page.
-    function bust(url) {
-        const sep = url.includes('?') ? '&' : '?';
-        return url + sep + '_cb=' + Date.now();
-    }
-
-    // Each pane holds two stacked iframes. We always load the next refresh
-    // into the *hidden* iframe, then cross-fade once it has finished loading.
-    // This makes updates seamless instead of flashing white every few seconds.
-    function makePane(grid, url) {
+    // Refresh one pane without ever blanking it: decode the next frame into a
+    // detached Image first, and only assign it to the on-screen <img> once it
+    // has finished loading. The cache-buster forces a fresh fetch each time.
+    function makePane(grid, cfg) {
         const pane = document.createElement('div');
         pane.className = 'pane';
-
-        const a = document.createElement('iframe');
-        const b = document.createElement('iframe');
-        a.setAttribute('scrolling', 'no');
-        b.setAttribute('scrolling', 'no');
-        pane.appendChild(a);
-        pane.appendChild(b);
+        const img = document.createElement('img');
+        pane.appendChild(img);
         grid.appendChild(pane);
 
-        // Show the first frame immediately.
-        a.classList.add('active');
-        a.src = bust(url);
+        function load() {
+            const next = new Image();
+            next.onload = function () { img.src = next.src; };
+            next.src = cfg.img + '?_cb=' + Date.now();
+        }
 
-        let visible = a;
-        let buffer = b;
-
-        setInterval(function () {
-            buffer.onload = function () {
-                buffer.onload = null;
-                buffer.classList.add('active');
-                visible.classList.remove('active');
-                const tmp = visible;
-                visible = buffer;
-                buffer = tmp;
-            };
-            buffer.src = bust(url);
-        }, CONFIG.refreshMs);
+        load();
+        setInterval(load, cfg.refreshMs);
     }
 
     window.addEventListener('DOMContentLoaded', function () {
         const grid = document.getElementById('grid');
-        CONFIG.urls.forEach(function (url) { makePane(grid, url); });
+        PANES.forEach(function (cfg) { makePane(grid, cfg); });
     });
     </script>
 </body>
@@ -138,7 +108,6 @@ async fn main() -> WebDriverResult<()> {
     file.write_all(html_content.as_bytes()).expect("Failed to write HTML content");
 
     println!("Generated grid HTML at: {}", file_path);
-    println!("Each pane reloads every {} ms.", REFRESH_MS);
 
     // Configure Chromium with our stability flags
     let mut caps = DesiredCapabilities::chrome();
@@ -159,8 +128,8 @@ async fn main() -> WebDriverResult<()> {
     println!("Loading dashboard...");
     driver.goto(&local_url).await?;
 
-    // Keep the program running so the browser stays open. The page now drives
-    // its own fast refresh loop in JavaScript, so we just keep the runtime alive.
+    // Keep the program running so the browser stays open. The page drives its
+    // own image-refresh loop in JavaScript, so we just keep the runtime alive.
     loop {
         sleep(Duration::from_secs(3600)).await;
     }
