@@ -1,0 +1,65 @@
+use std::time::Duration;
+use thirtyfour::prelude::*;
+use tokio::time::sleep;
+
+#[tokio::main]
+async fn main() -> WebDriverResult<()> {
+    println!("Starting LHC Vistar Dashboard...");
+
+    // 1. Configure Chromium to run in Kiosk (fullscreen) mode
+    let mut caps = DesiredCapabilities::chrome();
+    caps.add_chrome_arg("--kiosk")?;
+    caps.add_chrome_arg("--disable-infobars")?;
+    caps.add_chrome_arg("--start-fullscreen")?;
+    caps.add_chrome_arg("--incognito")?; // Prevents "restore pages" popups on crash
+
+    // 2. Connect to the local ChromeDriver 
+    // (We will start this binary in the background in Step 4)
+    let driver = WebDriver::new("http://localhost:9515", caps).await?;
+
+    // 3. Define the Vistar URLs you want to cycle through.
+    // The main URL is a portal, but specific vistars are passed via the 'usr' parameter.
+    let urls = vec![
+        "https://op-webtools.web.cern.ch/vistar/vistars.php?usr=LHC1",
+        "https://op-webtools.web.cern.ch/vistar/vistars.php?usr=LHC2",
+        "https://op-webtools.web.cern.ch/vistar/vistars.php?usr=LHC3",
+    ];
+
+    let mut index = 0;
+
+    // 4. Infinite loop to run the dashboard
+    loop {
+        let current_url = urls[index];
+        println!("Navigating to: {}", current_url);
+        
+        // Navigate to the webpage
+        driver.goto(current_url).await?;
+
+        // Wait for the page to load and stay at the top for a moment
+        sleep(Duration::from_secs(5)).await;
+
+        // --- SCROLLING LOGIC ---
+        // If the page is long and you want to scroll through it slowly:
+        let scroll_steps = 3;
+        for _ in 0..scroll_steps {
+            // Execute pure JavaScript via Rust to scroll down by 400 pixels
+            driver.execute("window.scrollBy({ top: 400, behavior: 'smooth' });", vec![]).await?;
+            
+            // Wait 5 seconds between each scroll
+            sleep(Duration::from_secs(5)).await;
+        }
+
+        // Wait a bit at the bottom before switching to the next page
+        sleep(Duration::from_secs(5)).await;
+
+        // Move to the next URL in the list
+        index = (index + 1) % urls.len();
+    }
+
+    // Driver will technically never quit due to the infinite loop,
+    // but this is standard boilerplate to cleanly close the browser.
+    #[allow(unreachable_code)]
+    driver.quit().await?;
+
+    Ok(())
+}
